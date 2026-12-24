@@ -1,16 +1,33 @@
 import binascii
+import gzip
 import os
 import platform
 import random
 import re
 import shutil
 import string
+import struct
 import subprocess
 import sys
 import sysconfig
+import tempfile
+import time
 from pathlib import Path
 import importlib.util
 import json
+
+SCAT_EXTENSIONS = [".hdf", ".qmdl", ".qmdl2", ".dlf", ".sdm", ".sdmraw"]
+# efira is used only for the formats not supported by scat
+EFIRA_EXTENSIONS = [".mlog", ".muxz", ".muxraw", ".qdss", ".trp", ".log"]
+
+EFIRA_IMAGE = "ghcr.io/reyzzxx/efira-viewer"
+
+EFIRA_DISSECTORS = {
+    ("LTE", "UL-DCCH"): "lte-rrc.ul.dcch",
+    ("LTE", "DL-DCCH"): "lte-rrc.dl.dcch",
+    ("NR", "UL-DCCH"): "nr-rrc.ul.dcch",
+    ("NR", "DL-DCCH"): "nr-rrc.dl.dcch",
+}
 
 
 def check_dep_installed(name: str) -> bool:
@@ -111,8 +128,39 @@ def check_scat_version(required_version: tuple[int, int]):
         sys.exit(1)
 
 
-def check_prerequisites():
-    check_python_version((3, 10))
+def is_docker_running() -> bool:
+    result = subprocess.call(
+        ["docker", "ps"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL
+    )
+    return result == 0
+
+
+def check_efira():
+    if not shutil.which("docker"):
+        print_stderr("docker not found, it's needed to run efira")
+        print("install it and run this script again: https://docs.docker.com/get-started/get-docker/")
+        sys.exit(1)
+
+    if not is_docker_running():
+        print("docker isn't running or you can't access it. please start it")
+        print("waiting for docker... (press Ctrl+C to cancel)")
+        while not is_docker_running():
+            time.sleep(2)
+
+    installed = subprocess.call(
+        ["docker", "image", "inspect", EFIRA_IMAGE],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    if installed != 0:
+        if not bool_question(
+            "efira isn't installed. should I download it (about 140 MB)? [Y/N] "
+        ):
+            sys.exit(1)
+        subprocess.check_call(["docker", "pull", EFIRA_IMAGE])
+
+
+def check_scat():
     if not shutil.which("scat"):
         res = bool_question(
             "scat isn't installed. should I try to install it automatically? [Y/N] "
@@ -123,6 +171,15 @@ def check_prerequisites():
             print("please install it manually")
             sys.exit(1)
     check_scat_version((2, 0))
+
+
+def check_prerequisites(file_extension: str):
+    check_python_version((3, 10))
+    if file_extension in EFIRA_EXTENSIONS:
+        print(f"{file_extension[1:]} logs are converted with efira")
+        check_efira()
+    else:
+        check_scat()
 
     if get_tshark_path() is None:
         print_stderr("tshark not found. please install wireshark/tshark")
@@ -151,6 +208,79 @@ def convert_log_to_pcap_with_scat(
         ["scat", *arguments, "-d", input_file, "-F", output_file],
         stdout=subprocess.DEVNULL,
     )
+
+
+def efira_command(mounts: list, main_class: str, *arguments: str) -> list:
+    command = ["docker", "run", "--rm", "-i"]
+    for mount in mounts:
+        command += ["--mount", f"type=bind,{mount}"]
+    # -Xss4m is what the viewer uses, deeply nested messages need it
+    command += ["--entrypoint", "java", EFIRA_IMAGE, "-Xss4m"]
+    command += ["-cp", "/app/efira-mlog.jar:/app/efira-raw.jar", main_class]
+    return command + list(arguments)
+
+
+def convert_log_to_mlog(input_file: Path, output_file: Path):
+    mounts = [
+        f"source={input_file},target=/in/{input_file.name},readonly",
+        f"source={output_file.parent},target=/out",
+    ]
+    arguments = [f"/in/{input_file.name}", f"/out/{output_file.name}", "--tools", "/app"]
+    subprocess.check_call(
+        efira_command(mounts, "efira.raw.Open", *arguments), stdout=subprocess.DEVNULL
+    )
+
+
+def read_efira_answer(stream) -> dict:
+    # an answer is "OK <length>" and that many bytes of gzipped json, or "ERR <reason>"
+    status, value = stream.readline().decode().strip().split(" ", 1)
+    if status != "OK":
+        raise RuntimeError(f"efira can't read this log: {value}")
+    return json.loads(gzip.decompress(stream.read(int(value))))
+
+
+def read_efira_messages(mlog: Path) -> list:
+    mounts = [f"source={mlog},target=/in/{mlog.name},readonly"]
+    command = efira_command(mounts, "efira.mlog.Worker", f"/in/{mlog.name}")
+    messages = []
+    with subprocess.Popen(
+        command, stdin=subprocess.PIPE, stdout=subprocess.PIPE
+    ) as reader:
+        log = read_efira_answer(reader.stdout)
+        for number, row in enumerate(log["m"]):
+            time_ms, layer, channel = row[0], log["layers"][row[2]], row[4]
+            dissector = EFIRA_DISSECTORS.get((layer, channel))
+            if dissector:
+                reader.stdin.write(f"m {number}\n".encode())
+                reader.stdin.flush()
+                pdu = read_efira_answer(reader.stdout)["hex"]
+                messages.append((time_ms, dissector, bytes.fromhex(pdu)))
+    return messages
+
+
+def write_exported_pdu_pcap(output_file: Path, messages: list):
+    with open(output_file, "wb") as pcap:
+        # link type 252 is LINKTYPE_WIRESHARK_UPPER_PDU
+        pcap.write(struct.pack("<IHHiIII", 0xA1B2C3D4, 2, 4, 0, 0, 262144, 252))
+        for time_ms, dissector, pdu in messages:
+            # tag 12 is the dissector name, tag 0 ends the tags. The name isn't padded
+            # because uecapabilityparser would read the padding as part of it
+            tags = struct.pack(">HH", 12, len(dissector)) + dissector.encode("ascii")
+            packet = tags + bytes(4) + pdu
+            seconds, millis = divmod(time_ms, 1000)
+            size = len(packet)
+            pcap.write(struct.pack("<IIII", seconds, millis * 1000, size, size))
+            pcap.write(packet)
+
+
+def convert_log_to_pcap_with_efira(input_file: Path, output_file: Path):
+    input_file = input_file.resolve()
+    with tempfile.TemporaryDirectory() as temp:
+        mlog = input_file
+        if input_file.suffix.lower() != ".mlog":
+            mlog = Path(temp).resolve() / "log.mlog"
+            convert_log_to_mlog(input_file, mlog)
+        write_exported_pdu_pcap(output_file, read_efira_messages(mlog))
 
 
 def convert_nsg_json_to_pcap(input_file: Path, output_file: Path):
@@ -203,13 +333,11 @@ def optimize_pcap(input_file: Path, output_file: Path):
 
 
 def main():
-    check_prerequisites()
-
     if len(sys.argv) >= 2:
         input_file = sys.argv[1]
     else:
         print_stderr("no argument supplied")
-        print("usage: python preprocess.py inputfile")
+        print("usage: python preprocessor.py inputfile")
         sys.exit(1)
 
     input_file_stripped = input_file.strip("'\"")
@@ -224,13 +352,9 @@ def main():
     supported_extensions = [
         ".pcap",
         ".pcapng",
-        ".hdf",
-        ".qmdl",
-        ".qmdl2",
-        ".dlf",
-        ".sdm",
-        ".sdmraw",
         ".json",
+        *SCAT_EXTENSIONS,
+        *EFIRA_EXTENSIONS,
     ]
 
     if file_extension not in supported_extensions:
@@ -240,22 +364,18 @@ def main():
         )
         sys.exit(1)
 
+    check_prerequisites(file_extension)
+
     path_without_extension = input_file_stripped.removesuffix(file_extension)
     rnd = "-" + get_random_string(4)
 
-    if file_extension in [
-        ".hdf",
-        ".qmdl",
-        ".qmdl2",
-        ".dlf",
-        ".sdm",
-        ".sdmraw",
-        ".json",
-    ]:
+    if file_extension in [".json", *SCAT_EXTENSIONS, *EFIRA_EXTENSIONS]:
         output_pcap = Path(f"{path_without_extension}{rnd}.pcap")
         print(f"converting {file_extension[1:]} to pcap...")
         if file_extension in [".json"]:
             convert_nsg_json_to_pcap(input_file_path, output_pcap)
+        elif file_extension in EFIRA_EXTENSIONS:
+            convert_log_to_pcap_with_efira(input_file_path, output_pcap)
         else:
             convert_log_to_pcap_with_scat(input_file_path, output_pcap, file_extension)
         print(f"pcap saved to {output_pcap}")
