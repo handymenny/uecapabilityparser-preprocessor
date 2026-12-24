@@ -36,7 +36,11 @@ Instead of steps 3-5, you can drag & drop the input file onto preprocessor.bat (
 | Packet capture  | PCAP, PCAPNG  |
 
 ## Dependencies
-- Python 3.7 or above
-- [Scat](https://github.com/fgsect/scat)
+- Python 3.10 or above
+- [Scat](https://github.com/fgsect/scat) 2.0.0 or above
 - Tshark (part of Wireshark)
+
+> [!WARNING]
+> - Older versions of scat use a different GSMTAPv3 format, which the bundled plugin can't decode. Upgrade scat and convert your baseband logs again.
+> - A `scat.lua` installed in your Wireshark plugin folders is loaded together with the bundled one and can conflict with it. Remove or disable it if it's an old version.
 
