@@ -2,6 +2,7 @@ import binascii
 import os
 import platform
 import random
+import re
 import shutil
 import string
 import subprocess
@@ -91,17 +92,37 @@ def get_tshark_path() -> str:
     return tshark_path
 
 
+def get_scat_version() -> tuple[int, ...] | None:
+    try:
+        result = subprocess.run(["scat", "--version"], capture_output=True, text=True)
+    except OSError:
+        return None
+    match = re.search(r"SCAT (\d+)\.(\d+)", result.stdout)
+    return tuple(map(int, match.groups())) if match else None
+
+
+def check_scat_version(required_version: tuple[int, int]):
+    version = get_scat_version()
+    if version is None or version < required_version:
+        print_stderr(
+            f"scat {required_version[0]}.{required_version[1]} or newer is required. "
+            "you can upgrade it by running 'pip install -U signalcat'"
+        )
+        sys.exit(1)
+
+
 def check_prerequisites():
-    check_python_version((3, 7))
+    check_python_version((3, 10))
     if not shutil.which("scat"):
         res = bool_question(
             "scat isn't installed. should I try to install it automatically? [Y/N] "
         )
         if res:
-            install_dependency("scat", "git+https://github.com/fgsect/scat")
+            install_dependency("scat", "signalcat")
         else:
             print("please install it manually")
             sys.exit(1)
+    check_scat_version((2, 0))
 
     if get_tshark_path() is None:
         print_stderr("tshark not found. please install wireshark/tshark")
