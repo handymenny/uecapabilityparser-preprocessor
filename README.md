@@ -33,7 +33,7 @@ Instead of steps 3-5, you can drag & drop the input file onto preprocessor.bat (
 ## Supported formats
 | Type  | Formats |
 | ------------- | ------------- |
-| Baseband log  | DLF, HDF, QMDL/QDML2 DIAG, SDM, NSG JSON, MLOG, MUXZ, MUXRAW, QDSS, TRP, LOG |
+| Baseband log  | DLF, HDF, QMDL/QDML2 DIAG, SDM, NSG JSON, MLOG, MUXZ, MUXRAW, QDSS, TRP, LOG, LOG.GZ |
 | Packet capture  | PCAP, PCAPNG  |
 
 ## Dependencies

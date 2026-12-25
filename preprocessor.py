@@ -18,7 +18,7 @@ import json
 
 SCAT_EXTENSIONS = [".hdf", ".qmdl", ".qmdl2", ".dlf", ".sdm", ".sdmraw"]
 # efira is used only for the formats not supported by scat
-EFIRA_EXTENSIONS = [".mlog", ".muxz", ".muxraw", ".qdss", ".trp", ".log"]
+EFIRA_EXTENSIONS = [".mlog", ".muxz", ".muxraw", ".qdss", ".trp", ".log", ".log.gz"]
 
 EFIRA_IMAGE = "ghcr.io/reyzzxx/efira-viewer"
 
@@ -348,6 +348,8 @@ def main():
         sys.exit(1)
 
     file_extension = input_file_path.suffix.lower()
+    if input_file_path.name.lower().endswith(".log.gz"):
+        file_extension = ".log.gz"
 
     supported_extensions = [
         ".pcap",
@@ -366,8 +368,14 @@ def main():
 
     check_prerequisites(file_extension)
 
-    path_without_extension = input_file_stripped.removesuffix(file_extension)
+    path_without_extension = input_file_stripped[: -len(file_extension)]
     rnd = "-" + get_random_string(4)
+
+    # docker can't mount files from network shares (mapped drives resolve to UNC paths)
+    if os.name == "nt" and str(input_file_path.resolve()).startswith("\\\\"):
+        print("input is on a network share, copying it to a temp folder...")
+        temp_dir = tempfile.TemporaryDirectory()  # removed on exit
+        input_file_path = Path(shutil.copy(input_file_path, temp_dir.name))
 
     if file_extension in [".json", *SCAT_EXTENSIONS, *EFIRA_EXTENSIONS]:
         output_pcap = Path(f"{path_without_extension}{rnd}.pcap")
